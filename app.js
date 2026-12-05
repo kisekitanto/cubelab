@@ -14,7 +14,7 @@
      advanced sets ................. OLLS (57 OLL), PLL list, F2L list (F2), Roux/ZZ sets, ZBLL
    STATE / NAV / LEARN / ALGS ...... app state, the tabs, and the algorithm pages
    TIMER ........................... desktop timer: settings, state machine, scrambles, stats
-   TRAINER ......................... Recognize, Practice, Quiz, My progress + the Smart queue
+   TRAINER ......................... Recognize, Practice (on-screen cube or your own), Quiz, My progress + the Smart queue
    BLINDFOLD ....................... Old Pochmann memo + solve
    ZBLL page, 2-look OLL lessons ... extra learning pages
    MOBILE TIMER, SOLVES, PROGRESS .. phone timer, solve list, chart, and the data bundle
@@ -2674,7 +2674,7 @@ function tpen(id, i) {
 
 /* ---------- TRAINER ---------- */
 /* Four modes share one engine:
-   Recognize = see a picture, pick its name      Practice = setup moves, timer, self-check
+   Recognize = see a picture, pick its name      Practice = do an algorithm yourself, timed + checked
    Quiz      = short scored test                 My progress = what you know, what to work on
    Everything is kept in TRD (localStorage key cl_tr). TRD is part of the backup bundle (bkData), so it is
    also saved to / restored from the signed-in Supabase account together with the rest of your data.
@@ -2689,24 +2689,26 @@ function tpen(id, i) {
 let TR = {
   set: "All",
   mode: "pr",
-  q: "smart",
   qn: 10,
-  pick: null,
   cur: null,
   why: "",
-  rev: false,
-  t0: 0,
-  run: false,
-  last: null,
   ok: 0,
   n: 0,
-  fb: "",
   opts: [],
   ans: null,
   res: null,
   seen: [],
   wk: [],
   qz: null
+};
+
+let AP = { set: "OLL", picks: [], mode: "timed", reps: 5, input: "cube", notation: true, smart: true };
+
+/* PS = the practice session that is running now. st: idle (choosing) | run | done (summary).
+   PS.A = the attempt in progress: st ready | run | judge (own cube, waiting for "did it work?") | ok | fail */
+let PS = {
+  st: "idle", gen: 0, cfg: null, pool: [], queue: [], i: 0, cur: null, A: null, log: [], recent: [],
+  api: null, iv: 0, beat: 0, busy: 0, mv: 0, chain: Promise.resolve(), mod: "", wide: false, shown: true, top: false, note: "", saved: false
 };
 
 let RC = { set: "All", scope: "all", picks: [], diff: "b", hint: true, lim: 0, len: 10 };
@@ -2737,16 +2739,9 @@ const TRL = { new: "New", weak: "Weak", learning: "Learning", mastered: "Mastere
 
 const TRH = {
   rec: "Look at the 3D cube and pick which case it is. Drag the cube to look around. You see the answer after every question.",
-  pr: "1) Do the setup moves on a solved cube. 2) Start the timer and solve it from memory, then stop. 3) Reveal the algorithm to check, and mark yourself.",
+  pr: "Practice algorithms again and again. Every attempt is timed, checked and saved, so you can watch yourself improve.",
   quiz: "A short test. Pick the right algorithm for a case, or the right case for an algorithm. Your score is saved when you finish.",
   prog: "How well you know each set, and which cases need more work."
-};
-
-const TRQ = {
-  smart: "Smart queue: cases you miss come back sooner, ones you know come back later, and new cases are added a few at a time.",
-  random: "Random: every case is equally likely.",
-  weak: "Only the cases you missed recently.",
-  pick: "The same case again and again, so you can drill one algorithm."
 };
 
 let TRD = trNorm(ls.get("cl_tr", null));
@@ -2775,6 +2770,11 @@ function trNorm(d) {
     for (const k in d.c) {
       const r = d.c[k];
       if (r && typeof r == "object" && r.n > 0) {
+        if (Array.isArray(r.rt)) {
+          r.rt = r.rt.filter(Array.isArray).slice(-20);
+        } else {
+          delete r.rt;
+        }
         o.c[k] = r;
       }
     }
@@ -2840,6 +2840,11 @@ function trMerge(a, b) {
       m.tn = ts.tn;
       m.tt = ts.tt;
     }
+    const rts = new Map();
+    [...(Array.isArray(x.rt) ? x.rt : []), ...(Array.isArray(y.rt) ? y.rt : [])].forEach((r) => rts.set(r[0] + "|" + r[4], r));
+    if (rts.size) {
+      m.rt = [...rts.values()].sort((p, q) => p[0] - q[0]).slice(-20);
+    }
     o.c[k] = m;
   }
   const seen = new Set(), h = [];
@@ -2892,9 +2897,9 @@ function trPrefsSave() {
   TRD.p = {
     set: TR.set,
     mode: TR.mode,
-    queue: TR.q == "pick" ? "smart" : TR.q,
     qn: TR.qn,
-    rc: { ...RC, picks: RC.picks.slice(0, 200) }
+    rc: { ...RC, picks: RC.picks.slice(0, 200) },
+    ap: { ...AP, picks: AP.picks.slice(0, 200) }
   };
   TRD.pu = Date.now();
   trSave();
@@ -2904,7 +2909,6 @@ function trPrefsIn() {
   const p = TRD.p || {};
   TR.set = SETS.includes(p.set) ? p.set : "All";
   TR.mode = ["rec", "pr", "quiz", "prog"].includes(p.mode) ? p.mode : "pr";
-  TR.q = ["smart", "random", "weak"].includes(p.queue) ? p.queue : "smart";
   TR.qn = [5, 10, 20].includes(+p.qn) ? +p.qn : 10;
   const r = p.rc || {};
   RC = {
@@ -2916,6 +2920,16 @@ function trPrefsIn() {
     len: [10, 20, 50, 0].includes(+r.len) ? +r.len : 10
   };
   RC.hint = r.hint === undefined ? RC.diff == "b" : !!r.hint;
+  const a = p.ap || {};
+  AP = {
+    set: SETS.includes(a.set) ? a.set : "OLL",
+    picks: Array.isArray(a.picks) ? a.picks.filter((k) => typeof k == "string").slice(0, 200) : [],
+    mode: ["free", "timed", "repeat", "random"].includes(a.mode) ? a.mode : "timed",
+    reps: [3, 5, 10, 20].includes(+a.reps) ? +a.reps : 5,
+    input: a.input == "own" ? "own" : "cube",
+    notation: a.notation === undefined ? true : !!a.notation,
+    smart: a.smart === undefined ? true : !!a.smart
+  };
 }
 
 /* --- how well is a case known? --- */
@@ -2964,7 +2978,7 @@ function trAgo(t) {
 }
 
 /* --- record one answer / attempt. mode: r recognize, p practice, q quiz. ms: solve time (practice only) --- */
-function trRecord(c, mode, good, ms, hint) {
+function trRecord(c, mode, good, ms, hint, notime, info) {
   actDay();
   const now = Date.now(),
     e = TRD.c[c.k] || (TRD.c[c.k] = { n: 0, ok: 0, s: 0, b: 0, l: 0 }),
@@ -2988,7 +3002,15 @@ function trRecord(c, mode, good, ms, hint) {
   if (good) {
     m[1]++;
   }
-  if (good && mode == "p" && ms > 0) {
+  if (mode == "p") {
+    /* e.rt = the last 20 practice attempts: [time, ms, solved, mode letter, attempt number] */
+    const rt = e.rt || (e.rt = []);
+    rt.push([now, ms > 0 ? Math.round(ms) : 0, good ? 1 : 0, (info && info.m) || "t", m[0]]);
+    if (rt.length > 20) {
+      e.rt = rt.slice(-20);
+    }
+  }
+  if (good && mode == "p" && ms > 0 && !notime) {
     e.tt = (e.tt || 0) + ms;
     e.tn = (e.tn || 0) + 1;
     if (!e.bt || ms < e.bt) {
@@ -3029,9 +3051,9 @@ function trW(c, now, act) {
   return [w, s == "weak" ? "Weak spot" : due ? "Due for review" : "Review"];
 }
 
-function trPickN(pool, n, avoid) {
+function trPickN(pool, n, avoid, forceSmart) {
   const now = Date.now(),
-    smart = TR.mode == "quiz" || TR.mode == "rec" || TR.q != "random",
+    smart = forceSmart !== undefined ? forceSmart : TR.mode == "quiz" || TR.mode == "rec",
     out = [];
   let p = pool.slice();
   const act = pool.filter((c) => {
@@ -3039,7 +3061,7 @@ function trPickN(pool, n, avoid) {
     return s == "weak" || s == "learning";
   }).length;
   while (out.length < n && p.length) {
-    let cand = p.length > 3 ? p.filter((c) => !(avoid || []).includes(c.k)) : p;
+    let cand = p.filter((c) => !(avoid || []).includes(c.k));
     if (!cand.length) {
       cand = p;
     }
@@ -3057,12 +3079,8 @@ function trPickN(pool, n, avoid) {
   return out;
 }
 
-function trPool(pics, weak) {
-  let p = ALL.filter((c) => trIn(c) && (!pics || GM[c.s]));
-  if (weak) {
-    p = p.filter((c) => trSt(c) == "weak");
-  }
-  return p;
+function trPool(pics) {
+  return ALL.filter((c) => trIn(c) && (!pics || GM[c.s]));
 }
 
 /* wrong answers: two look-alikes from the same set, then others. Never a case that draws the same picture as the right one. */
@@ -3104,16 +3122,14 @@ function trInit() {
   trCss();
   trPills();
   trCtl();
-  if (TR.mode == "rec") {
-    if (RS.st == "run" && performance.now() - RS.beat > 1500) {
-      recPauseNow();
-    }
-    trView();
-  } else if (TR.mode == "pr" && !TR.cur) {
-    nextCase();
-  } else {
-    trView();
+  if (TR.mode == "rec" && RS.st == "run" && performance.now() - RS.beat > 1500) {
+    recPauseNow();
   }
+  /* a running practice attempt that nobody was watching (the page was left) cannot be timed fairly */
+  if (TR.mode == "pr" && PS.st == "run" && PS.A && PS.A.st == "run" && performance.now() - PS.beat > 1500) {
+    apAbandon("That attempt was cancelled because you left the page.");
+  }
+  trView();
 }
 
 function trPills() {
@@ -3132,28 +3148,15 @@ function trCtl() {
   if (!e) {
     return;
   }
-  if (TR.mode == "prog" || TR.mode == "rec") {
+  /* Recognize and Practice have their own choosing screens; only the Quiz uses this bar */
+  if (TR.mode != "quiz") {
     e.hidden = true;
     return;
   }
   e.hidden = false;
   const set = `<label for="ts"><b>Set</b></label><select id="ts" data-tr="set">${SETS.map((s) => `<option ${s == TR.set ? "selected" : ""}>${s}</option>`).join("")}</select>`;
-  let more, help;
-  if (TR.mode == "quiz") {
-    more = `<label for="tqn"><b>Questions</b></label><select id="tqn" data-tr="qn">${[5, 10, 20].map((n) => `<option ${n == TR.qn ? "selected" : ""}>${n}</option>`).join("")}</select>`;
-    help = "Questions favor your weak and due cases.";
-  } else {
-    const ops = [["smart", "Smart queue"], ["random", "Random"], ["weak", "Weak cases only"]];
-    if (TR.mode == "pr") {
-      ops.push(["pick", "One case…"]);
-    }
-    more = `<label for="tq"><b>Order</b></label><select id="tq" data-tr="queue">${ops.map(([v, l]) => `<option value="${v}" ${v == TR.q ? "selected" : ""}>${l}</option>`).join("")}</select>`;
-    if (TR.mode == "pr" && TR.q == "pick") {
-      more += `<select id="tcp" data-tr="pick" aria-label="Case to practice">${ALL.filter(trIn).map((c) => `<option value="${c.k}" ${c.k == TR.pick ? "selected" : ""}>${TR.set == "All" ? c.s + ": " : ""}${c.n}</option>`).join("")}</select>`;
-    }
-    help = TRQ[TR.q];
-  }
-  e.innerHTML = `<div class="row">${set}${more}<span class="mu" id="tst"></span></div><p class="mu" style="margin:8px 0 0">${help}</p>`;
+  const more = `<label for="tqn"><b>Questions</b></label><select id="tqn" data-tr="qn">${[5, 10, 20].map((n) => `<option ${n == TR.qn ? "selected" : ""}>${n}</option>`).join("")}</select>`;
+  e.innerHTML = `<div class="row">${set}${more}<span class="mu" id="tst"></span></div><p class="mu" style="margin:8px 0 0">Questions favor your weak and due cases.</p>`;
 }
 
 function trCount() {
@@ -3172,7 +3175,10 @@ function trView() {
   if (TR.mode == "rec") {
     return recView();
   }
-  e.innerHTML = ({ pr: prHtml, quiz: qzHtml, prog: progHtml })[TR.mode]();
+  if (TR.mode == "pr") {
+    return apView();
+  }
+  e.innerHTML = ({ quiz: qzHtml, prog: progHtml })[TR.mode]();
   const s = $("#tst");
   if (s) {
     s.textContent = trCount();
@@ -3194,39 +3200,31 @@ function trView() {
 const trShow = trView;
 
 function trEmpty() {
-  if (TR.mode != "pr" && !trPool(true, false).length) {
-    return `<p>This set has no pictures, so it cannot be used here. Pick another set, or use <b>Practice</b>.</p>`;
-  }
-  if (TR.q == "weak") {
-    return `<p><b>No weak cases right now. Nice!</b></p><p class="mu">Switch <b>Order</b> to Smart queue to keep practicing.</p>`;
-  }
-  return `<p>No cases in this set.</p>`;
+  return `<p>This set has no pictures, so it cannot be used for a quiz. Pick another set.</p>`;
 }
 
 function trMode(m) {
-  if (m == "rec" && TR.mode == "rec" && (RS.st == "run" || RS.st == "pause")) {
+  if (m == TR.mode && ((m == "rec" && (RS.st == "run" || RS.st == "pause")) || (m == "pr" && PS.st == "run"))) {
     return;
   }
   if (TR.mode == "rec" && m != "rec") {
     recPauseNow();
   }
-  TR.run = false;
+  if (TR.mode == "pr" && m != "pr") {
+    apLeave();
+  }
   TR.mode = m;
-  TR.fb = "";
   TR.ok = 0;
   TR.n = 0;
   TR.cur = null;
   TR.ans = null;
-  if (m != "pr" && TR.q == "pick") {
-    TR.q = "smart";
-  }
   trPrefsSave();
   trPills();
   trCtl();
   if (m == "rec") {
     recOpen();
   } else if (m == "pr") {
-    nextCase();
+    apOpen();
   } else {
     trView();
   }
@@ -3236,39 +3234,48 @@ function trAfter() {
   TR.cur = null;
   TR.ans = null;
   TR.seen = [];
-  if (TR.mode == "pr") {
-    nextCase();
-  } else {
-    trView();
-  }
+  trView();
 }
 
 function trChange(el) {
   const v = el.value, w = el.dataset.tr;
   if (w == "set") {
     TR.set = v;
-    TR.fb = "";
     TR.ok = 0;
     TR.n = 0;
     TR.qz = null;
-    TR.pick = null;
     trPrefsSave();
     trCtl();
     return trAfter();
   }
-  if (w == "queue") {
-    TR.q = v;
-    TR.fb = "";
-    if (v == "pick") {
-      TR.pick = TR.cur && trIn(TR.cur) ? TR.cur.k : (ALL.find(trIn) || {}).k || null;
+  if (w == "aset") {
+    AP.set = v;
+    AP.picks = [];
+    trPrefsSave();
+    return trView();
+  }
+  if (w == "areps") {
+    AP.reps = +v;
+    return trPrefsSave();
+  }
+  if (w == "asmart") {
+    AP.smart = el.checked;
+    return trPrefsSave();
+  }
+  if (w == "anote") {
+    AP.notation = el.checked;
+    return trPrefsSave();
+  }
+  if (w == "apick") {
+    const i = AP.picks.indexOf(v);
+    if (el.checked && i < 0) {
+      AP.picks.push(v);
+    }
+    if (!el.checked && i >= 0) {
+      AP.picks.splice(i, 1);
     }
     trPrefsSave();
-    trCtl();
-    return v == "pick" ? nextCase() : trAfter();
-  }
-  if (w == "pick") {
-    TR.pick = v;
-    return nextCase();
+    return apCount();
   }
   if (w == "qn") {
     TR.qn = +v;
@@ -3318,6 +3325,9 @@ function trAct(t) {
   if (k == "mode") {
     return trMode(p[2]);
   }
+  if (k == "p") {
+    return apAct(p);
+  }
   if (k[0] == "r") {
     return recAct(k, p);
   }
@@ -3331,18 +3341,19 @@ function trAct(t) {
     return qzStart();
   }
   if (k == "wk") {
-    const c = ALL.find((x) => x.k == TR.wk[+p[2]]);
-    if (!c) {
-      return;
-    }
-    TR.set = c.m == "ZBLL" ? "ZBLL" : c.s;
-    TR.q = "pick";
-    TR.pick = c.k;
-    return trMode("pr");
+    return apLaunch([TR.wk[+p[2]]], "timed");
   }
   if (k == "weak") {
-    TR.q = "weak";
-    TR.set = p[2] == "z" ? "ZBLL" : p[2] && p[2] != "a" ? p[2] : "All";
+    /* "Practice weak cases": start on the cases you are weakest at in that set (or just open the chooser if there are none) */
+    const where = p[2], inScope = (c) => where == "z" ? c.m == "ZBLL" : !where || where == "a" ? c.m != "ZBLL" : c.s == where;
+    const weak = ALL.filter((c) => inScope(c) && trSt(c) == "weak").map((c) => c.k);
+    if (weak.length) {
+      return apLaunch(weak, "random");
+    }
+    AP.set = where == "z" ? "ZBLL" : where && where != "a" ? where : "All";
+    AP.picks = [];
+    trPrefsSave();
+    PS.st = "idle";
     return trMode("pr");
   }
 }
@@ -4017,77 +4028,910 @@ function trFb(c, good, picked, res, act, label) {
   return `<p class="${good ? "ok" : "bad"}"><b>${good ? "✓ Correct" : "✗ Not quite"}</b> — ${good ? "it is" : "it was"} <b>${c.n}</b>${good ? "" : ", not " + picked.n}.</p><p class="mu" style="margin:0 0 4px">${c.t}</p>${chip(c.a)}<p class="mu">${trNote(c, res)}</p><div class="row"><button class="btn" data-a="wt">▶ Watch</button><button class="btn pr" data-a="${act}">${label}</button></div>`;
 }
 
-/* --- Practice (the original drill, now with history, times and a smarter queue) --- */
-function nextCase() {
-  TR.rev = false;
-  TR.run = false;
-  TR.last = null;
-  TR.ans = null;
-  if (TR.q == "pick") {
-    const c = ALL.find((x) => x.k == TR.pick && trIn(x)) || ALL.find(trIn) || null;
-    TR.cur = c;
-    TR.pick = c ? c.k : null;
-    TR.why = "Your pick";
-  } else {
-    const pool = trPool(false, TR.q == "weak");
-    if (!pool.length) {
-      TR.cur = null;
+/* --- Practice: run an algorithm yourself, timed and checked -------------------------------------------------
+   You choose algorithms, then every attempt shows the case on a 3D cube. There are two ways to do an attempt:
+
+     On-screen cube   You make the moves (keyboard or the move pad). After every move the cube is checked, and the
+                      attempt only counts when the cube really is solved. The clock starts with your first move
+                      (or when you press Start) and stops by itself the moment the cube is solved.
+     My own cube      You do it on a real cube, stop the timer, and say whether it worked.
+
+   Modes:  Free (times are saved but not counted), Timed, Repeated (the same algorithm N times), Random.
+   Every attempt is saved with TRD.c[key].rt = [[time, ms, solved, mode, attempt number], ...] (last 20). */
+const APMODES = [["free", "Free"], ["timed", "Timed"], ["repeat", "Repeated"], ["random", "Random"]];
+const APHELP = {
+  free: "No pressure. Every attempt is saved to your history, but its time does not count toward your best or average.",
+  timed: "Go as fast as you can. Your best and average times are updated after every solved attempt.",
+  repeat: "Do the same algorithm again and again, a set number of times. Great for building speed and consistency.",
+  random: "A different algorithm from your chosen ones each time. Weak ones can come up more often."
+};
+const APLETTER = { free: "f", timed: "t", repeat: "r", random: "x" };
+
+/* ---------- notation ---------- */
+/* Accepts R L U D F B (faces), M E S (slices), r l u d f b or Rw Lw ... (wide turns), x y z (whole cube),
+   each optionally followed by ' (prime) or 2 (double). R2' means the same as R2. */
+function apParse(text) {
+  const moves = [], errors = [];
+  String(text).trim().split(/\s+/).filter(Boolean).forEach((tok, index) => {
+    let face, suffix, m = /^([RLUDFB])w(2'?|')?$/.exec(tok);
+    if (m) {
+      face = m[1].toLowerCase();
+      suffix = m[2];
+    } else if ((m = /^([RLUDFBMESrludfbxyz])(2'?|')?$/.exec(tok))) {
+      face = m[1];
+      suffix = m[2];
     } else {
-      const x = trPickN(pool, 1, TR.seen)[0];
-      TR.cur = x.c;
-      TR.why = x.why;
+      errors.push({ index, token: tok });
+      return;
+    }
+    moves.push(face + (suffix === "'" ? "'" : suffix ? "2" : ""));
+  });
+  return { ok: errors.length === 0 && moves.length > 0, moves, errors };
+}
+
+const apInvTok = (t) => t.endsWith("'") ? t.slice(0, -1) : t.endsWith("2") ? t : t + "'";
+
+/* ---------- is the cube done? ---------- */
+/* the 24 ways to hold a cube, as sequences of x / y turns */
+let APROT = null;
+function apRotations() {
+  if (APROT) {
+    return APROT;
+  }
+  const seen = new Set([trKeyFull(cube())]), out = [[]];
+  for (let i = 0; i < out.length; i++) {
+    for (const t of ["x", "y"]) {
+      const seq = [...out[i], t], S = cube();
+      seq.forEach((m) => mv(S, m));
+      const k = trKeyFull(S);
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(seq);
+      }
     }
   }
-  trSeen();
+  APROT = out;
+  return out;
+}
+
+/* every way the same cube can look when held differently, as comparable keys */
+function apOrbit(T) {
+  const keys = new Set();
+  apRotations().forEach((seq) => {
+    const S = T.map(cp);
+    seq.forEach((m) => mv(S, m));
+    keys.add(trKeyFull(S));
+  });
+  return keys;
+}
+
+/* solved = every face shows one colour and the six faces show six different colours (held any way up) */
+function apSolved(S) {
+  const face = {};
+  for (const s of S) {
+    const k = s.n.join();
+    (face[k] = face[k] || new Set()).add(s.c);
+  }
+  const colours = [];
+  for (const k in face) {
+    if (face[k].size !== 1) {
+      return false;
+    }
+    colours.push([...face[k]][0]);
+  }
+  return new Set(colours).size === 6;
+}
+
+/* last-layer sets may end with the top layer a turn off (the AUF), which still counts */
+const apLastLayer = (c) => c.m === "ZBLL" || ["OLL", "PLL", "CMLL", "OCLL", "COLL", "EPLL"].includes(c.s);
+const AP_FACE = { "0,1,0": "U", "0,-1,0": "D", "0,0,1": "F", "0,0,-1": "B", "1,0,0": "R", "-1,0,0": "L" };
+
+function apSolvedAuf(S, c) {
+  if (apSolved(S)) {
+    return true;
+  }
+  if (!apLastLayer(c)) {
+    return false;
+  }
+  /* the "top" layer is the one holding the yellow centre, however the cube has been turned */
+  const centre = S.find((s) => s.c === "U" && s.o.filter((v) => v).length === 1);
+  const face = centre && AP_FACE[centre.n.join()];
+  if (!face) {
+    return false;
+  }
+  return ["", "'", "2"].some((suffix) => {
+    const T = S.map(cp);
+    mv(T, face + suffix);
+    return apSolved(T);
+  });
+}
+
+/* what the user's own alternative algorithms leave behind (only needed when that is not a plain solved cube) */
+function apTargets(c) {
+  const out = [];
+  (UX[c.id] || []).forEach((alt) => {
+    const p = apParse(alt);
+    if (!p.ok) {
+      return;
+    }
+    const T = caseState(c.a);
+    p.moves.forEach((m) => mv(T, m));
+    if (!apSolved(T)) {
+      out.push(apOrbit(T));
+    }
+  });
+  return out;
+}
+
+function apDone(A, c) {
+  return apSolvedAuf(A.S, c) || (A.alts.length > 0 && A.alts.some((set) => set.has(trKeyFull(A.S))));
+}
+
+/* ---------- choosing what to practice ---------- */
+const apIn = (c) => AP.set === "All" ? c.m !== "ZBLL" : c.s === AP.set || (AP.set === "ZBLL" && c.m === "ZBLL");
+const apCases = () => ALL.filter(apIn);
+function apPool() {
+  const all = apCases();
+  const chosen = all.filter((c) => AP.picks.includes(c.k));
+  return chosen.length ? chosen : all;
+}
+
+/* ---------- starting, loading and leaving ---------- */
+function apFresh(c) {
+  return { st: "ready", S: caseState(c.a), alts: apTargets(c), hist: [], t0: 0, ms: 0, pb: false, before: null };
+}
+
+function apStart() {
+  const pool = apPool();
+  if (!pool.length) {
+    return trView();
+  }
+  clearInterval(PS.iv);
+  PS.cfg = { ...AP };
+  PS.st = "run";
+  PS.gen++;
+  PS.pool = pool;
+  PS.log = [];
+  PS.recent = [];
+  PS.saved = false;
+  PS.i = 0;
+  PS.queue = [];
+  if (AP.mode === "repeat") {
+    pool.forEach((c) => {
+      for (let r = 0; r < AP.reps; r++) {
+        PS.queue.push(c.k);
+      }
+    });
+  } else if (AP.mode !== "random") {
+    PS.queue = pool.map((c) => c.k);
+  }
+  apLoad();
   trView();
 }
 
-function trLine(c) {
-  const e = TRD.c[c.k];
-  if (!e || !e.n) {
-    return "Not tried yet.";
+/* load the algorithm for the current position (same = keep the current one and just start a fresh attempt) */
+function apLoad(same) {
+  const cf = PS.cfg;
+  let c = PS.cur;
+  if (!same || !c) {
+    if (cf.mode === "random") {
+      const pick = trPickN(PS.pool, 1, PS.recent, cf.smart)[0];
+      c = pick.c;
+      PS.recent = [c.k];
+    } else {
+      c = trByK()[PS.queue[PS.i]];
+    }
   }
-  return `${trLv(e)} ${TRL[trState(e)]} · ${e.ok} of ${e.n} correct${e.tn ? ` · best ${fmt(e.bt)} · average ${fmt(e.tt / e.tn)}` : ""}`;
+  clearInterval(PS.iv);
+  PS.cur = c;
+  TR.cur = c;
+  PS.A = apFresh(c);
+  PS.mod = "";
+  PS.wide = false;
+  PS.note = "";
+  PS.shown = cf.notation;
+  apShow();
 }
 
-function prHtml() {
-  const c = TR.cur;
-  if (!c) {
-    return trEmpty();
-  }
-  return `${TR.fb ? `<div class="trfb" role="status">${TR.fb}</div>` : ""}<div class="row" style="justify-content:space-between"><span class="mu">${c.m} · ${c.s}</span><span class="trwhy">${TR.why}</span></div>
-<div class="cs">${dia(c.a, c.s)}<div><h2>${c.n}</h2><p class="mu">${c.t}</p><p class="mu" style="margin-bottom:2px">Setup moves (do these on a solved cube):</p>${chip(inv(c.a))}</div></div>
-<div class="row"><button class="btn" data-a="sw">${TR.run ? "■ Stop" : "⏱ Start timer"}</button><span id="trt" style="font:700 1.2rem ui-monospace,monospace">${TR.last != null ? fmt(TR.last) : ""}</span></div>
-${TR.rev ? `<p class="mu" style="margin:12px 0 0">Algorithm:</p>${chip(c.a)}${(UX[c.id] || []).length ? `<p class="mu">Your alternatives:</p>${UX[c.id].map((x) => chip(x)).join("")}` : ""}<div class="row"><button class="btn" data-a="wt">▶ Watch</button><button class="btn pr" data-a="ok">✓ Got it</button><button class="btn" data-a="no">✗ Missed</button></div>` : `<div class="row" style="margin-top:12px"><button class="btn pr" data-a="rv">Reveal algorithm</button></div>`}
-<p class="mu" style="margin:10px 0 0">${trLine(c)}</p>`;
+/* put the cube on screen into the attempt's current state (after any turn that is still animating) */
+function apShow() {
+  const g = ++PS.mv;
+  PS.chain = PS.chain.then(() => {
+    if (PS.api && PS.A && g === PS.mv) {
+      PS.api.set(PS.A.S);
+    }
+  });
 }
 
-function trTick() {
-  if (TR.run) {
-    const e = $("#trt");
-    if (!e) {
-      TR.run = false;
+function apBegin() {
+  if (PS.st !== "run") {
+    return;
+  }
+  let A = PS.A;
+  if (A.st === "ok" || A.st === "fail") {
+    PS.A = A = apFresh(PS.cur);
+    apShow();
+  }
+  if (A.st === "ready") {
+    A.st = "run";
+    A.t0 = performance.now();
+    apTimer();
+  }
+  apSync();
+}
+
+function apReset() {
+  if (PS.st !== "run") {
+    return;
+  }
+  clearInterval(PS.iv);
+  PS.A = apFresh(PS.cur);
+  PS.mod = "";
+  PS.wide = false;
+  PS.note = "";
+  apShow();
+  apSync();
+}
+
+/* an attempt that was running is dropped without being recorded (the user left, or switched algorithm) */
+function apAbandon(why) {
+  if (PS.st !== "run" || !PS.A || (PS.A.st !== "run" && PS.A.st !== "judge")) {
+    return;
+  }
+  clearInterval(PS.iv);
+  PS.A = apFresh(PS.cur);
+  PS.note = why || "";
+  apShow();
+}
+
+function apLeave() {
+  apAbandon("That attempt was cancelled because you left the page.");
+}
+
+function apOpen() {
+  trView();
+}
+
+function apNext() {
+  if (PS.st !== "run") {
+    return;
+  }
+  clearInterval(PS.iv);
+  if (PS.cfg.mode === "random") {
+    apLoad();
+  } else if (PS.cfg.mode === "repeat") {
+    const key = PS.queue[PS.i];
+    let j = PS.i;
+    while (j < PS.queue.length && PS.queue[j] === key) {
+      j++;
+    }
+    if (j >= PS.queue.length) {
+      return apFinish();
+    }
+    PS.i = j;
+    apLoad();
+  } else {
+    PS.i = (PS.i + 1) % PS.queue.length;
+    apLoad(PS.queue.length === 1);
+  }
+  trView();
+}
+
+/* another attempt (Repeated mode: the next repetition) */
+function apAgain() {
+  if (PS.st !== "run") {
+    return;
+  }
+  if (PS.cfg.mode === "repeat") {
+    PS.i++;
+    if (PS.i >= PS.queue.length) {
+      return apFinish();
+    }
+    apLoad(PS.queue[PS.i] === PS.cur.k);
+  } else {
+    apLoad(true);
+  }
+  trView();
+}
+
+function apFinish() {
+  clearInterval(PS.iv);
+  if (PS.st === "run") {
+    apAbandon();
+    PS.st = "done";
+  }
+  trView();
+}
+
+/* start a session straight away on chosen algorithms (used by "Practice this" and "Practice weak cases") */
+function apLaunch(keys, mode) {
+  const by = trByK(), cs = keys.map((k) => by[k]).filter(Boolean);
+  if (!cs.length) {
+    return;
+  }
+  AP.set = cs.every((c) => c.m === "ZBLL") ? "ZBLL" : cs.every((c) => c.s === cs[0].s) ? cs[0].s : "All";
+  AP.picks = cs.map((c) => c.k);
+  AP.mode = mode;
+  AP.smart = true;
+  trPrefsSave();
+  PS.st = "idle";
+  trMode("pr");
+  apStart();
+}
+
+/* ---------- making moves ---------- */
+function apElapsed() {
+  return PS.A && PS.A.st === "run" ? performance.now() - PS.A.t0 : PS.A ? PS.A.ms : 0;
+}
+
+function apTimer() {
+  clearInterval(PS.iv);
+  PS.iv = setInterval(apTick, 50);
+}
+
+function apTick() {
+  const e = $("#ptm");
+  if (!e || !PS.A || PS.A.st !== "run") {
+    clearInterval(PS.iv);
+    return;
+  }
+  PS.beat = performance.now();
+  e.textContent = (apElapsed() / 1000).toFixed(2);
+}
+
+/* turn the on-screen cube, one turn at a time (turns that arrive faster than they animate are applied instantly) */
+function apAnimate(tok) {
+  const g = PS.mv;
+  PS.busy++;
+  PS.chain = PS.chain.then(() => (PS.api && g === PS.mv ? PS.api.go(tok, PS.busy > 3) : null)).then(() => {
+    PS.busy--;
+    if (PS.busy === 0 && PS.api && PS.A && g === PS.mv) {
+      PS.api.set(PS.A.S);
+    }
+  });
+}
+
+function apMove(tok) {
+  const A = PS.A;
+  if (PS.st !== "run" || PS.cfg.input !== "cube" || !A || (A.st !== "ready" && A.st !== "run")) {
+    return false;
+  }
+  const now = performance.now();
+  if (A.st === "ready") {
+    A.st = "run";
+    A.t0 = now;
+    apTimer();
+  }
+  mv(A.S, tok);
+  A.hist.push(tok);
+  apAnimate(tok);
+  if (apDone(A, PS.cur)) {
+    apComplete(true, Math.round(now - A.t0));
+  } else {
+    apSync();
+  }
+  return true;
+}
+
+/* a pending "wide" turns R L U D F B into r l u d f b (two layers); it only applies to the next move */
+const apWideTok = (tok) => PS.wide && "RLUDFB".includes(tok) ? tok.toLowerCase() : tok;
+
+function apPad(face) {
+  const suffix = PS.mod === "prime" ? "'" : PS.mod === "double" ? "2" : "";
+  const tok = apWideTok(face) + suffix;
+  PS.mod = "";
+  PS.wide = false;
+  if (!apMove(tok)) {
+    apSync();
+  }
+}
+
+function apMod(which) {
+  PS.mod = PS.mod === which ? "" : which;
+  apSync();
+}
+
+function apWide() {
+  PS.wide = !PS.wide;
+  apSync();
+}
+
+function apUndo() {
+  const A = PS.A;
+  if (!A || PS.st !== "run" || (A.st !== "ready" && A.st !== "run") || !A.hist.length) {
+    return;
+  }
+  const back = apInvTok(A.hist.pop());
+  mv(A.S, back);
+  apAnimate(back);
+  if (A.st === "run" && apDone(A, PS.cur)) {
+    apComplete(true, Math.round(performance.now() - A.t0));
+  } else {
+    apSync();
+  }
+}
+
+/* keyboard: R L U D F B M E S x y z (Shift = prime). Press 2 or ' first for a double or prime turn, w first for a wide turn. Backspace = undo. */
+document.addEventListener("keydown", (e) => {
+  if (tab !== "trainer" || TR.mode !== "pr" || PS.st !== "run" || !PS.A || PS.cfg.input !== "cube") {
+    return;
+  }
+  if (PS.A.st !== "ready" && PS.A.st !== "run") {
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) {
+    return;
+  }
+  const t = e.target;
+  if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) {
+    return;
+  }
+  if (!$("#vw").hidden || !$("#sd").hidden) {
+    return;
+  }
+  const key = e.key;
+  if (key === "Backspace") {
+    e.preventDefault();
+    return apUndo();
+  }
+  if (key === "'" || key === "\u2019") {
+    e.preventDefault();
+    return apMod("prime");
+  }
+  if (key === "2") {
+    e.preventDefault();
+    return apMod("double");
+  }
+  if (key === "w" || key === "W") {
+    e.preventDefault();
+    return apWide();
+  }
+  if (key.length !== 1) {
+    return;
+  }
+  const k = key.toLowerCase();
+  let tok = "rludfbmes".includes(k) ? k.toUpperCase() : "xyz".includes(k) ? k : "";
+  if (!tok) {
+    return;
+  }
+  e.preventDefault();
+  const suffix = PS.mod === "prime" ? "'" : PS.mod === "double" ? "2" : e.shiftKey ? "'" : "";
+  tok = apWideTok(tok);
+  PS.mod = "";
+  PS.wide = false;
+  if (!apMove(tok + suffix)) {
+    apSync();
+  }
+});
+
+/* an attempt that is running while the page is hidden cannot be timed fairly */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && PS.st === "run" && PS.A && PS.A.st === "run") {
+    apAbandon("That attempt was cancelled because the page was hidden.");
+    if ($("#phd")) {
+      apSync();
+    }
+  }
+});
+
+/* ---------- own cube ---------- */
+function apStop() {
+  const A = PS.A;
+  if (PS.st !== "run" || PS.cfg.input !== "own" || A.st !== "run") {
+    return;
+  }
+  A.ms = Math.round(performance.now() - A.t0);
+  A.st = "judge";
+  clearInterval(PS.iv);
+  apSync();
+}
+
+function apJudge(solved) {
+  const A = PS.A;
+  if (PS.st !== "run" || A.st !== "judge") {
+    return;
+  }
+  apComplete(solved, A.ms);
+}
+
+function apGiveUp() {
+  const A = PS.A;
+  if (PS.st !== "run" || PS.cfg.input !== "cube" || A.st !== "run") {
+    return;
+  }
+  apComplete(false, Math.round(performance.now() - A.t0));
+}
+
+/* ---------- recording an attempt ---------- */
+function apStats(c) {
+  const e = TRD.c[c.k] || {}, p = e.p || [0, 0], rt = e.rt || [];
+  return {
+    attempts: p[0], solved: p[1],
+    best: e.bt || null,
+    avg: e.tn ? e.tt / e.tn : null,
+    timedN: e.tn || 0,
+    wins: rt.filter((r) => r[2] && r[3] !== "f"),   // solved timed attempts, oldest first
+    recent: rt.slice(-8)
+  };
+}
+
+function apTrend(wins) {
+  const ms = wins.map((r) => r[1]);
+  if (ms.length < 2) {
+    return "";
+  }
+  const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+  const k = Math.min(5, Math.floor(ms.length / 2));
+  const last = mean(ms.slice(-k)), prev = mean(ms.slice(-2 * k, -k)), d = last - prev;
+  const what = k === 1 ? "Your latest time" : `Your last ${k} times`;
+  const before = k === 1 ? "the one before" : `the ${k} before`;
+  const change = Math.abs(d) < 10 ? "no real change" : `${fmt(Math.abs(d))} s ${d < 0 ? "faster" : "slower"} (${Math.round(Math.abs(d) / prev * 100)}%)`;
+  return `${what} (${fmt(last)} s) vs ${before} (${fmt(prev)} s): ${change}.`;
+}
+
+function apComplete(solved, ms) {
+  const A = PS.A, c = PS.cur, cf = PS.cfg, timed = cf.mode !== "free";
+  clearInterval(PS.iv);
+  A.st = solved ? "ok" : "fail";
+  A.ms = ms;
+  A.before = apStats(c);
+  A.pb = solved && timed && ms > 0 && (A.before.best == null || ms < A.before.best);
+  const res = trRecord(c, "p", solved, ms, false, !timed, { m: APLETTER[cf.mode] });
+  A.res = res;
+  PS.log.push({ k: c.k, ms, ok: solved, m: APLETTER[cf.mode], ts: Date.now() });
+  apSync();
+}
+
+/* ---------- screens ---------- */
+function apView() {
+  const e = $("#tc");
+  if (!e) {
+    return;
+  }
+  if (PS.st === "run") {
+    const key = PS.gen + ":" + PS.cur.k;
+    if (!$("#pq") || $("#pq").dataset.k !== key) {
+      e.innerHTML = `<div id="pq" data-k="${key}"><div id="phd"></div><div id="pcw"><canvas id="pcv" class="cb" width="640" height="640" role="img" aria-label="3D cube showing the case. Drag to rotate."></canvas><div class="rcb"><button class="btn" id="ptop" data-a="tr:p:top">Top view</button></div></div><div id="pbody"></div></div>`;
+      apCube();
+    }
+    apSync();
+    return;
+  }
+  e.innerHTML = PS.st === "done" ? apSum() : apSetup();
+  if (PS.st === "idle") {
+    apThumbs();
+  }
+}
+
+function apCube() {
+  const cv = $("#pcv");
+  if (!cv || !PS.A) {
+    return;
+  }
+  PS.api = cube3d(cv, PS.A.S);
+  PS.api.sp = 3;
+  PS.api.view(-.65, GM[PS.cur.s] === 3 ? .5 : .85);
+  PS.top = false;
+  PS.chain = Promise.resolve();
+  PS.busy = 0;
+}
+
+function apTop() {
+  if (!PS.api || !PS.cur) {
+    return;
+  }
+  PS.top = !PS.top;
+  PS.api.view(PS.top ? 0 : -.65, PS.top ? 1.45 : GM[PS.cur.s] === 3 ? .5 : .85);
+  const b = $("#ptop");
+  if (b) {
+    b.textContent = PS.top ? "3D view" : "Top view";
+  }
+}
+
+function apReplay() {
+  if (PS.st !== "run" || !PS.cur || (PS.A && (PS.A.st === "run" || PS.A.st === "judge"))) {
+    return;
+  }
+  watch(PS.cur.a, caseState(PS.cur.a), PS.cur.n);
+}
+
+function apNote() {
+  PS.shown = !PS.shown;
+  apSync();
+}
+
+/* the move-by-move notation. When your moves follow the algorithm, the ones you have done turn green. */
+function apNotation(c, A) {
+  const alg = apParse(c.a).moves, cube = PS.cfg.input === "cube";
+  const onScript = A.hist.length <= alg.length && A.hist.every((t, i) => t === alg[i]);
+  const done = cube && onScript ? A.hist.length : 0;
+  const chips = alg.map((t, i) => `<span class="pmv${i < done ? " dn" : i === done && cube && onScript && A.st === "run" ? " nx" : ""}">${t.replace("'", "′")}</span>`).join("");
+  const alts = UX[c.id] || [];
+  return `<div class="pnote"><div class="pmvs" aria-label="Algorithm ${c.a}">${chips}</div>${chip(c.a)}${alts.length ? `<p class="mu" style="margin:6px 0 2px">Your alternative${alts.length > 1 ? "s" : ""}. Any of them solves this case:</p>${alts.map((x) => chip(x)).join("")}` : ""}</div>`;
+}
+
+function apPadHtml() {
+  const label = (f) => apWideTok(f) + (PS.mod === "prime" ? "′" : PS.mod === "double" ? "2" : "");
+  const row = (list) => `<div class="padrow">${list.map((f) => `<button class="btn pbtn" data-a="tr:p:m:${f}" aria-label="${f} turn">${label(f)}</button>`).join("")}</div>`;
+  const toggle = (cmd, on, text) => `<button class="btn pbtn${on ? " on" : ""}" data-a="tr:p:${cmd}" aria-pressed="${on}">${text}</button>`;
+  return `<div class="pad" role="group" aria-label="Move pad">${row(["U", "L", "F", "R", "B", "D"])}${row(["M", "E", "S", "x", "y", "z"])}<div class="padrow pad4">${toggle("mod:prime", PS.mod === "prime", "′ Prime")}${toggle("mod:double", PS.mod === "double", "2 Double")}${toggle("wide", PS.wide, "w Wide")}<button class="btn pbtn" data-a="tr:p:undo">⌫ Undo</button></div></div>`;
+}
+
+const apAgo = (ts) => trAgo(ts);
+function apRecent(st) {
+  if (!st.recent.length) {
+    return "";
+  }
+  const names = { f: "free", t: "timed", r: "repeated", x: "random" };
+  return `<div class="aprecent"><span class="mu">Recent:</span> ${st.recent.map((r) => `<span class="apr ${r[2] ? "ok" : "bad"}${r[3] === "f" ? " free" : ""}" title="Attempt ${r[4]} · ${names[r[3]] || ""} · ${apAgo(r[0])}">${r[2] ? "✓" : "✗"} ${r[1] ? fmt(r[1]) : "–"}</span>`).join(" ")}</div>`;
+}
+
+function apFb(c, A) {
+  const cf = PS.cfg, timed = cf.mode !== "free", st = apStats(c);
+  if (A.st === "fail") {
+    return `<p class="bad"><b>✗ Not solved.</b> This attempt is saved as unsuccessful${A.ms ? " (" + fmt(A.ms) + " s)" : ""}. Your earlier attempts are untouched.</p>`;
+  }
+  const first = A.before.best == null;
+  const head = `<p class="ok"><b>✓ Solved in ${fmt(A.ms)} s</b>${A.pb ? (first ? " · 🏆 your first personal best!" : " · 🏆 new personal best!") : ""}</p>`;
+  const info = timed
+    ? `<p class="mu" style="margin:0 0 4px">Personal best ${fmt(st.best)} s${A.pb && !first ? ` (was ${fmt(A.before.best)} s)` : ""} · average ${fmt(st.avg)} s over ${st.timedN} timed attempt${st.timedN === 1 ? "" : "s"}</p>`
+    : `<p class="mu" style="margin:0 0 4px">Free practice: this time is saved in your history but does not count toward your best or average.</p>`;
+  const trend = timed ? apTrend(st.wins) : "";
+  return head + info + (trend ? `<p class="mu" style="margin:0 0 4px">${trend}</p>` : "") + `<p class="mu" style="margin:0 0 4px">${trNote(c, A.res)}</p>`;
+}
+
+function apSync() {
+  const c = PS.cur, A = PS.A;
+  if (!c || !A || !$("#phd")) {
+    return;
+  }
+  const cf = PS.cfg, own = cf.input === "own", st = apStats(c), N = PS.queue.length;
+  const ses = PS.log.filter((x) => x.k === c.k).length;
+  const finished = A.st === "ok" || A.st === "fail";
+  const rep = cf.mode === "repeat" ? `Repetition ${Math.min(PS.i + 1, N)} of ${N}` : "";
+  const time = (A.st === "run" ? apElapsed() / 1000 : A.ms / 1000).toFixed(2);
+  const modeName = APMODES.find((m) => m[0] === cf.mode)[1] + (rep ? " · " + rep : "") + (own ? " · own cube" : "");
+  /* the running time lives in the header so it is always next to the cube, even on a small screen */
+  $("#phd").innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><div><b>${c.n}</b> <span class="trwhy">${c.s}</span><div class="mu">${modeName}</div></div><b id="ptm" class="ptime" aria-label="Current time in seconds">${time}</b></div>${cf.mode === "repeat" ? `<div class="bar trb" role="progressbar" aria-label="Repetitions" aria-valuemin="0" aria-valuemax="${N}" aria-valuenow="${PS.i}"><i style="width:${PS.i / N * 100}%;background:var(--ac)"></i></div>` : ""}`;
+  const stats = `<div class="grid"><div class="st"><span class="mu">Attempt</span><b>${st.attempts + (finished ? 0 : 1)}</b><span class="mu">${ses} this session</span></div><div class="st"><span class="mu">Best</span><b>${st.best == null ? "–" : fmt(st.best)}</b></div><div class="st"><span class="mu">Average</span><b>${st.avg == null ? "–" : fmt(st.avg)}</b></div></div>`;
+  let msg = "";
+  if (PS.note) {
+    msg = `<p class="trfb" role="status">${PS.note}</p>`;
+  } else if (A.st === "ready") {
+    msg = own
+      ? `<p class="mu">Do the setup moves on a solved cube, press <b>Start</b>, solve it, then press <b>Stop</b>.</p><p class="mu" style="margin:0 0 4px">Setup moves:</p>${chip(inv(c.a))}`
+      : `<p class="mu">Make the moves on the cube. The clock starts with your first move (or press <b>Start</b>) and stops by itself when the cube is solved.</p>`;
+  } else if (A.st === "run") {
+    msg = own ? `<p class="mu">Solving… press <b>Stop</b> when you are done.</p>` : `<p class="mu">${A.hist.length} move${A.hist.length === 1 ? "" : "s"} so far. The cube is checked after every move.</p>`;
+  } else if (A.st === "judge") {
+    msg = `<p><b>Stopped at ${fmt(A.ms)} s.</b> Did you solve it?</p><div class="row"><button class="btn pr" data-a="tr:p:yes">✓ Yes, solved</button><button class="btn" data-a="tr:p:no">✗ No</button></div>`;
+  }
+  const feedback = finished ? `<div id="pfb" role="status" aria-live="polite">${apFb(c, A)}</div>` : "";
+  let main = "", pad = "";
+  if (finished) {
+    const again = cf.mode === "repeat" ? (PS.i >= N - 1 ? "See summary" : `Next repetition (${PS.i + 2} of ${N})`) : "Another attempt";
+    const nextLabel = cf.mode === "random" ? "Random algorithm" : cf.mode === "repeat" && PS.queue.lastIndexOf(c.k) >= N - 1 ? "Finish" : "Next algorithm";
+    main = `<div class="row" style="margin:6px 0"><button class="btn pr" data-a="tr:p:again">${again}</button><button class="btn" data-a="tr:p:next">⏭ ${nextLabel}</button></div>`;
+  } else if (A.st === "ready") {
+    main = `<div class="row" style="margin:6px 0"><button class="btn pr" data-a="tr:p:begin">▶ ${own ? "Start timer" : "Start"}</button></div>`;
+  } else if (A.st === "run") {
+    main = own
+      ? `<div class="row" style="margin:6px 0"><button class="btn pr" data-a="tr:p:stop">■ Stop</button></div>`
+      : `<div class="row" style="margin:6px 0"><button class="btn" data-a="tr:p:giveup">🏳 Give up</button></div>`;
+  }
+  if (!own && (A.st === "ready" || A.st === "run")) {
+    pad = apPadHtml();
+  }
+  const help = pad ? `<details class="aphelp"><summary>Keyboard</summary><p class="mu" style="margin:4px 0">Type <b>R L U D F B M E S x y z</b> for a clockwise turn. Hold <b>Shift</b> for a prime turn. Press <b>2</b> or <b>′</b> first for a double or prime turn, and <b>w</b> first for a wide turn (<b>w</b> then <b>R</b> = r). <b>Backspace</b> undoes the last move.</p></details>` : "";
+  const running = A.st === "run" || A.st === "judge";
+  const tools = `<div class="row aptools"><button class="btn" data-a="tr:p:reset">↺ Reset cube</button><button class="btn" data-a="tr:p:replay" ${running ? "disabled" : ""} title="${running ? "Finish or reset the attempt first" : "Watch the algorithm play"}">▶ Replay</button><button class="btn" data-a="tr:p:note">${PS.shown ? "🙈 Hide" : "👁 Show"} notation</button><button class="btn" data-a="tr:p:next">⏭ Next algorithm</button><button class="btn" data-a="tr:p:end">■ Finish</button></div>`;
+  $("#pcw").hidden = false;
+  /* order: what you need while solving (message, Start, move pad) comes right under the cube; details follow */
+  $("#pbody").innerHTML = (finished ? feedback + main : msg + main + pad) + stats + (PS.shown ? apNotation(c, A) : `<p class="mu">Notation hidden.</p>`) + help + apRecent(st) + tools;
+  const f = $("#pbody .pr");
+  if (f && finished) {
+    try {
+      f.focus({ preventScroll: true });
+    } catch (x) {}
+  }
+}
+
+/* ---------- choosing screen ---------- */
+function apSetup() {
+  const cs = apCases(), pool = apPool(), chosen = AP.picks.filter((k) => cs.some((c) => c.k === k)).length;
+  const own = AP.input === "own";
+  const rows = cs.map((c) => {
+    const alts = UX[c.id] || [];
+    return `<label class="aprow" data-find="${esc((c.n + " " + c.s + " " + c.a).toLowerCase())}"><input type="checkbox" data-tr="apick" value="${esc(c.k)}" ${AP.picks.includes(c.k) ? "checked" : ""}><span class="apth" data-ci="${esc(c.k)}"></span><span class="apinfo"><b>${c.n}</b> <span class="mu">${c.n.includes(c.s) ? "" : c.s}</span><code>${c.a}</code>${alts.map((x) => `<code class="alt">${x}</code>`).join("")}</span></label>`;
+  }).join("");
+  return `<h3>Algorithm practice</h3><p class="mu" style="margin-top:0">Pick algorithms, then do them again and again. Every attempt is timed and saved, so you can watch yourself get faster.</p>
+<div class="row"><label for="aset"><b>Category</b></label><select id="aset" data-tr="aset">${SETS.map((s) => `<option value="${s}" ${s === AP.set ? "selected" : ""}>${s} (${ALL.filter((c) => s === "All" ? c.m !== "ZBLL" : c.s === s || (s === "ZBLL" && c.m === "ZBLL")).length})</option>`).join("")}</select></div>
+<p style="margin:12px 0 4px"><b>Algorithms</b> <span class="mu" id="apc">${chosen ? chosen + " selected" : "none selected: all " + cs.length + " will be used"}</span></p>
+<input type="search" id="asq" placeholder="Search by name or moves…" aria-label="Search algorithms" autocomplete="off">
+<div class="row" style="margin-bottom:6px"><button class="btn" data-a="tr:p:all" style="padding:6px 14px">Select shown</button><button class="btn" data-a="tr:p:none" style="padding:6px 14px">Clear</button></div>
+<div class="aplist" id="apl">${rows}</div>
+<p style="margin:14px 0 4px"><b>Mode</b></p><div class="pills" style="margin-bottom:4px">${APMODES.map(([v, l]) => `<button class="pill ${v === AP.mode ? "on" : ""}" data-a="tr:p:mode:${v}" aria-pressed="${v === AP.mode}">${l}</button>`).join("")}</div>
+<p class="mu" style="margin:0 0 8px">${APHELP[AP.mode]}</p>
+<div class="row">${AP.mode === "repeat" ? `<label for="areps"><b>Repeat</b></label><select id="areps" data-tr="areps">${[3, 5, 10, 20].map((n) => `<option ${n === AP.reps ? "selected" : ""}>${n}</option>`).join("")}</select><span class="mu">times each</span>` : ""}${AP.mode === "random" ? `<label style="display:flex;align-items:center;gap:8px;min-height:38px"><input type="checkbox" data-tr="asmart" ${AP.smart ? "checked" : ""}> Show my weak algorithms more often</label>` : ""}</div>
+<p style="margin:12px 0 4px"><b>How do you want to practice?</b></p><div class="pills" style="margin-bottom:4px"><button class="pill ${own ? "" : "on"}" data-a="tr:p:in:cube" aria-pressed="${!own}">On-screen cube</button><button class="pill ${own ? "on" : ""}" data-a="tr:p:in:own" aria-pressed="${own}">My own cube</button></div>
+<p class="mu" style="margin:0 0 8px">${own ? "Do the algorithm on a real cube and time yourself. You tell us whether it worked." : "Do the moves on the virtual cube with your keyboard or the move pad. The cube is checked after every move."}</p>
+<label style="display:flex;align-items:center;gap:8px;min-height:38px"><input type="checkbox" data-tr="anote" ${AP.notation ? "checked" : ""}> Show the notation while I practice</label>
+<div class="row" style="margin-top:10px"><button class="btn pr" data-a="tr:p:start">▶ Start practice (${pool.length} algorithm${pool.length === 1 ? "" : "s"})</button></div>`;
+}
+
+/* thumbnails are drawn only when a row scrolls into view, so even the 493 ZBLL cases stay light */
+function apThumbs() {
+  const list = $("#apl");
+  if (!list) {
+    return;
+  }
+  const by = trByK(), fill = (el) => {
+    if (el.dataset.done) {
       return;
     }
-    e.textContent = fmt(performance.now() - TR.t0);
-    requestAnimationFrame(trTick);
+    const c = by[el.dataset.ci];
+    el.dataset.done = "1";
+    if (c) {
+      el.innerHTML = dia(c.a, c.s);
+    }
+  };
+  const spans = [...list.querySelectorAll(".apth")];
+  if (typeof IntersectionObserver === "undefined") {
+    spans.slice(0, 40).forEach(fill);
+    return;
+  }
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach((en) => {
+      if (en.isIntersecting) {
+        fill(en.target);
+        io.unobserve(en.target);
+      }
+    });
+  }, { root: list, rootMargin: "120px" });
+  spans.forEach((s) => io.observe(s));
+}
+
+function apCount() {
+  const cs = apCases(), chosen = AP.picks.filter((k) => cs.some((c) => c.k === k)).length, p = $("#apc"), b = $("#apstart") || document.querySelector('[data-a="tr:p:start"]');
+  if (p) {
+    p.textContent = chosen ? chosen + " selected" : "none selected: all " + cs.length + " will be used";
+  }
+  if (b) {
+    const n = apPool().length;
+    b.textContent = `▶ Start practice (${n} algorithm${n === 1 ? "" : "s"})`;
   }
 }
 
-function trAns(good) {
-  const c = TR.cur, ms = TR.last || 0;
-  TR.n++;
-  if (good) {
-    TR.ok++;
+/* live search in the list */
+document.addEventListener("input", (e) => {
+  if (e.target.id !== "asq") {
+    return;
   }
-  const r = trRecord(c, "p", good, ms);
-  TR.fb = good ? `<span class="ok">✓</span> <b>${c.n}</b> · ${TRL[r.after]}${r.before != r.after ? " (was " + TRL[r.before] + ")" : ""}${ms ? " · " + fmt(ms) + " s" : ""}` : `<span class="bad">✗</span> <b>${c.n}</b> will come back soon.`;
-  nextCase();
+  const q = e.target.value.trim().toLowerCase();
+  document.querySelectorAll("#apl .aprow").forEach((r) => {
+    r.hidden = q !== "" && !r.dataset.find.includes(q);
+  });
+});
+
+/* ---------- summary ---------- */
+function apSum() {
+  const L = PS.log, ok = L.filter((x) => x.ok), timed = ok.filter((x) => x.m !== "f");
+  if (!L.length) {
+    return `<h3>Session ended</h3><p>No attempts were made.</p><div class="row"><button class="btn pr" data-a="tr:p:start">↻ Practice again</button><button class="btn" data-a="tr:p:setup">Change settings</button></div>`;
+  }
+  const by = trByK(), keys = [...new Set(L.map((x) => x.k))];
+  const mean = (a) => a.reduce((s, x) => s + x.ms, 0) / a.length;
+  const per = keys.map((k) => {
+    const a = L.filter((x) => x.k === k), w = a.filter((x) => x.ok && x.m !== "f");
+    return `<tr><td><b>${by[k].n}</b> <span class="mu">${by[k].n.includes(by[k].s) ? "" : by[k].s}</span></td><td>${a.filter((x) => x.ok).length}/${a.length}</td><td>${w.length ? fmt(Math.min(...w.map((x) => x.ms))) : "–"}</td><td>${w.length ? fmt(mean(w)) : "–"}</td></tr>`;
+  }).join("");
+  const spread = timed.length > 2 ? Math.sqrt(timed.reduce((s, x) => s + Math.pow(x.ms - mean(timed), 2), 0) / timed.length) : null;
+  return `<h2>${ok.length} of ${L.length} solved</h2><p class="mu" style="margin-top:0">${PS.cfg.input === "own" ? "On your own cube" : "On the on-screen cube"} · ${APMODES.find((m) => m[0] === PS.cfg.mode)[1]}. All attempts are saved.</p>
+<div class="grid"><div class="st"><span class="mu">Attempts</span><b>${L.length}</b></div><div class="st"><span class="mu">Solved</span><b>${recPct(ok.length, L.length)}</b></div><div class="st"><span class="mu">Best time</span><b>${timed.length ? fmt(Math.min(...timed.map((x) => x.ms))) : "–"}</b></div><div class="st"><span class="mu">Average</span><b>${timed.length ? fmt(mean(timed)) : "–"}</b></div></div>
+${spread != null ? `<p class="mu">Consistency: your times vary by about ±${fmt(spread)} s. The smaller, the steadier you are.</p>` : ""}
+<table class="rt"><thead><tr><th>Algorithm</th><th>Solved</th><th>Best</th><th>Average</th></tr></thead><tbody>${per}</tbody></table>
+<h3 style="margin-top:12px">Attempts</h3><div class="aprecent">${L.map((x, i) => `<span class="apr ${x.ok ? "ok" : "bad"}${x.m === "f" ? " free" : ""}" title="${by[x.k].n}">${i + 1}. ${x.ok ? "✓" : "✗"} ${x.ms ? fmt(x.ms) : "–"}</span>`).join(" ")}</div>
+<div class="row" style="margin-top:12px"><button class="btn pr" data-a="tr:p:start">↻ Practice again</button><button class="btn" data-a="tr:p:setup">Change settings</button></div>`;
+}
+
+/* ---------- My progress: the algorithms you practised most recently ---------- */
+function apProg() {
+  const by = trByK(), list = Object.keys(TRD.c).filter((k) => by[k] && TRD.c[k].rt && TRD.c[k].rt.length).sort((a, b) => TRD.c[b].l - TRD.c[a].l).slice(0, 5);
+  if (!list.length) {
+    return "";
+  }
+  return `<h3 style="margin-top:14px">Algorithm practice</h3>${list.map((k) => {
+    const c = by[k], st = apStats(c), trend = apTrend(st.wins);
+    return `<div class="case"><b>${c.n}</b> <span class="mu">${c.n.includes(c.s) ? "" : c.s}</span><div class="mu">${st.solved} of ${st.attempts} solved · best ${st.best ? fmt(st.best) + " s" : "–"} · average ${st.avg ? fmt(st.avg) + " s" : "–"}</div>${trend ? `<div class="mu">${trend}</div>` : ""}</div>`;
+  }).join("")}`;
+}
+
+/* ---------- buttons and checkboxes ---------- */
+function apAct(p) {
+  const c = p[2];
+  if (c === "start") {
+    return apStart();
+  }
+  if (c === "begin") {
+    return apBegin();
+  }
+  if (c === "reset") {
+    return apReset();
+  }
+  if (c === "replay") {
+    return apReplay();
+  }
+  if (c === "note") {
+    return apNote();
+  }
+  if (c === "next") {
+    return apNext();
+  }
+  if (c === "again") {
+    return apAgain();
+  }
+  if (c === "giveup") {
+    return apGiveUp();
+  }
+  if (c === "undo") {
+    return apUndo();
+  }
+  if (c === "m") {
+    return apPad(p[3]);
+  }
+  if (c === "mod") {
+    return apMod(p[3]);
+  }
+  if (c === "wide") {
+    return apWide();
+  }
+  if (c === "stop") {
+    return apStop();
+  }
+  if (c === "yes") {
+    return apJudge(true);
+  }
+  if (c === "no") {
+    return apJudge(false);
+  }
+  if (c === "end") {
+    return apFinish();
+  }
+  if (c === "top") {
+    return apTop();
+  }
+  if (c === "setup") {
+    PS.st = "idle";
+    return trView();
+  }
+  if (c === "mode") {
+    AP.mode = p[3];
+    trPrefsSave();
+    return trView();
+  }
+  if (c === "in") {
+    AP.input = p[3];
+    trPrefsSave();
+    return trView();
+  }
+  if (c === "all") {
+    const shown = [...document.querySelectorAll("#apl .aprow:not([hidden]) input")].map((i) => i.value);
+    AP.picks = [...new Set([...AP.picks, ...shown])];
+    document.querySelectorAll("#apl .aprow:not([hidden]) input").forEach((i) => (i.checked = true));
+    trPrefsSave();
+    return apCount();
+  }
+  if (c === "none") {
+    AP.picks = [];
+    document.querySelectorAll("#apl input").forEach((i) => (i.checked = false));
+    trPrefsSave();
+    return apCount();
+  }
 }
 
 /* --- Quiz --- */
 function qzStart() {
-  const pool = trPool(true, false);
+  const pool = trPool(true);
   if (pool.length < 2) {
     return trView();
   }
@@ -4157,10 +5001,10 @@ function qzNext() {
 function qzHtml() {
   const q = TR.qz;
   if (!q) {
-    if (!trPool(true, false).length) {
+    if (!trPool(true).length) {
       return trEmpty();
     }
-    const n = Math.min(TR.qn, trPool(true, false).length),
+    const n = Math.min(TR.qn, trPool(true).length),
       last = TRD.q.filter((x) => x[1] == TR.set).slice(-1)[0];
     return `<h3>Case quiz · ${TR.set}</h3><p>${n} questions. Each one shows a case and asks for its algorithm, or shows an algorithm and asks which case it solves.</p>${last ? `<p class="mu">Last time on ${TR.set}: ${last[3]} of ${last[2]} (${trAgo(last[0])})</p>` : ""}<button class="btn pr" data-a="tr:qs">Start quiz</button>`;
   }
@@ -4242,6 +5086,7 @@ function progHtml() {
   return `<div class="grid"><div class="st"><span class="mu">Recognize</span>${sk("r")}</div><div class="st"><span class="mu">Practice</span>${sk("p")}</div><div class="st"><span class="mu">Quiz</span>${sk("q")}</div></div>
 ${trend ? `<p>${trend}</p>` : ""}
 ${recProg()}
+${apProg()}
 <h3 style="margin-top:14px">By set</h3>${sets.map((x) => { const pc = (v) => x.t ? v / x.t * 100 : 0; return `<div class="trs"><div class="row" style="justify-content:space-between"><b>${x.s}</b><span class="mu">${x.k.mastered} of ${x.t} mastered${x.k.weak ? ` · <span class="bad">${x.k.weak} weak</span>` : ""}</span></div><div class="bar trb" role="img" aria-label="${x.s}: ${x.k.mastered} mastered, ${x.k.learning} learning, ${x.k.weak} weak, ${x.k.new} new"><i style="width:${pc(x.k.mastered)}%;background:var(--ok)"></i><i style="width:${pc(x.k.learning)}%;background:var(--ac)"></i><i style="width:${pc(x.k.weak)}%;background:var(--bad)"></i></div></div>`; }).join("")}
 <p class="mu"><span class="dot" style="background:var(--ok)"></span>Mastered <span class="dot" style="background:var(--ac);margin-left:10px"></span>Learning <span class="dot" style="background:var(--bad);margin-left:10px"></span>Weak <span class="dot" style="background:var(--bd);margin-left:10px"></span>New</p>
 <h3 style="margin-top:14px">Needs work</h3>${wk.length ? wk.map((c, i) => { const e = TRD.c[c.k]; return `<div class="cs case">${dia(c.a, c.s)}<div><b>${c.n}</b> <span class="mu">${c.n.includes(c.s) ? "" : c.s}</span><p class="mu" style="margin:0">${e.n - e.ok} missed of ${e.n}${e.tn ? ` · average ${fmt(e.tt / e.tn)}` : ""}</p><button class="btn" style="margin-top:6px;padding:6px 14px" data-a="tr:wk:${i}">Practice this</button></div></div>`; }).join("") + `<div class="row" style="margin-top:10px"><button class="btn pr" data-a="tr:weak:${weakAll.every((c) => c.m == "ZBLL") ? "z" : "a"}">Practice weak cases (${weakAll.length})</button></div>` : `<p class="mu">No weak cases right now. Keep going!</p>`}
@@ -4267,7 +5112,38 @@ const TRCSS = `#trk[hidden]{display:none}#trk .row{gap:8px 10px}
 .trck{display:grid;grid-template-columns:repeat(auto-fill,minmax(125px,1fr));gap:0 8px;max-height:220px;overflow:auto;border:1px solid var(--bd);border-radius:10px;padding:4px 6px;margin:6px 0}
 .trck label{display:flex;align-items:center;gap:8px;min-height:38px;cursor:pointer}.trck input{width:auto;margin:0;transform:scale(1.2)}
 .rtb{height:6px;background:var(--bd);border-radius:4px;overflow:hidden;margin:6px 0}.rtb i{display:block;height:100%;background:var(--ac)}
-#tc .btn:disabled{opacity:.5;cursor:not-allowed}#tc input[type=checkbox]{flex:none;min-width:0;width:auto;margin:0}`;
+#tc .btn:disabled{opacity:.5;cursor:not-allowed}#tc input[type=checkbox]{flex:none;min-width:0;width:auto;margin:0}
+/* ---- algorithm practice ---- */
+.aplist{max-height:320px;overflow:auto;border:1px solid var(--bd);border-radius:10px;margin:6px 0}
+.aprow{display:flex;align-items:center;gap:10px;min-height:58px;padding:4px 10px;border-top:1px solid var(--bd);cursor:pointer}
+.aprow:first-child{border-top:0}
+.aprow[hidden]{display:none}
+.aprow input{width:auto;margin:0;flex:none;transform:scale(1.25)}
+.apth{flex:none;width:52px;height:52px}
+.apth .dg{width:52px;height:52px;box-shadow:none;border-radius:6px}
+.apinfo{min-width:0;display:flex;flex-direction:column}
+.apinfo code{font:600 .78rem/1.35 ui-monospace,Menlo,Consolas,monospace;color:var(--mu);overflow-wrap:anywhere}
+.apinfo code.alt{color:var(--ac)}
+#pcv.cb{width:min(100%,460px)}
+#pcw{text-align:center}
+#pcw[hidden]{display:none}
+.ptime{font:800 2rem/1 ui-monospace,Menlo,Consolas,monospace}
+.pmvs{display:flex;flex-wrap:wrap;gap:5px;margin:8px 0 6px}
+.pmv{font:700 .95rem ui-monospace,Menlo,Consolas,monospace;padding:3px 9px;border:1px solid var(--bd);border-radius:8px;min-width:2.2em;text-align:center}
+.pmv.dn{background:var(--ok);border-color:var(--ok);color:#fff}
+.pmv.nx{border-color:var(--ac);box-shadow:0 0 0 2px color-mix(in srgb,var(--ac) 35%,transparent)}
+.pad{margin:10px 0}
+.padrow{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:6px}
+.padrow.pad4{grid-template-columns:repeat(4,1fr)}
+.pbtn{min-height:48px;padding:6px 4px;font-weight:700;touch-action:manipulation;border-radius:12px}
+.btn.on{background:var(--ac);border-color:var(--ac);color:var(--onac,#fff)}
+.aphelp{margin:4px 0 8px}
+.aprecent{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}
+.apr{font:600 .8rem ui-monospace,Menlo,Consolas,monospace;padding:2px 8px;border:1px solid var(--bd);border-radius:999px}
+.apr.free{opacity:.6}
+.aptools{margin-top:10px}
+#tc .btn:disabled{opacity:.5;cursor:not-allowed}
+`;
 
 function trCss() {
   if (document.getElementById("trcss")) {
@@ -6578,30 +7454,6 @@ document.addEventListener("click", (e) => {
   }
   if (a == "wt") {
     return watch(TR.cur.a, caseState(TR.cur.a), TR.cur.n);
-  }
-  if (a == "rv") {
-    TR.rev = true;
-    return trShow();
-  }
-  if (a == "ok") {
-    return trAns(true);
-  }
-  if (a == "no") {
-    return trAns(false);
-  }
-  if (a == "sw") {
-    if (TR.run) {
-      TR.run = false;
-      TR.last = performance.now() - TR.t0;
-      trShow();
-    } else {
-      TR.run = true;
-      TR.last = null;
-      TR.t0 = performance.now();
-      trShow();
-      trTick();
-    }
-    return;
   }
   if (t.id == "bset" || t.id == "bset2") {
     const q = $("#setpop");
