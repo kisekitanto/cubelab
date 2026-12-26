@@ -433,7 +433,7 @@ function setMain(id, v) {
   });
 }
 
-function alts(c, s) {
+function userAlts(c, s) {
   const id = c.id,
     L = UX[id] || [],
     ed = (i, v) => ED && ED.id == id && ED.i == i ? `<div class="row"><input id="ei" value="${(ED.v ?? v).replace(/"/g, "&quot;")}" placeholder="R U R' U'"><button class="btn pr" data-e="sv">${ED.w ? "Save anyway" : "Save"}</button><button class="btn" data-e="cn">Cancel</button></div><div class="bad" style="font-size:.85rem">${ED.m || ""}</div>` : "",
@@ -446,6 +446,10 @@ function alts(c, s) {
 function edAct(t) {
   const a = t.dataset.e, id = t.dataset.id, i = +t.dataset.i, s = t.dataset.s;
   if (a == "wt") {
+    if (i >= 100) {
+      watchAlternative(id, i);
+      return;
+    }
     const c = ALL.find((x) => x.id == id) || { a: id, n: "Algorithm" },
       al = i >= 0 ? UX[id][i] : c.a;
     watch(al, caseState(c.a), (c.n || "Algorithm") + (i >= 0 ? " (your way)" : ""));
@@ -989,16 +993,26 @@ const OC = [["H", 20], ["Pi", 21], ["U", 22], ["T", 23], ["L", 24], ["Anti-Sune"
 
 /* ---------- "More ways" under an algorithm ---------- */
 
+/* Extra algorithms live in algs-extra.js, which loads after this file. Read them lazily. */
+function moreFor(c) {
+  if (!c.more) {
+    const E = typeof window != "undefined" && window.EXTRA_ALGS;
+    c.more = (E && E[c.n]) || [];
+  }
+  return c.more;
+}
+
 /*
  * A folded box with the extra algorithms of a case. Tap the moves to copy them,
  * press Watch to see one on the 3D cube. (Watch buttons use data-i = 100 + position.)
  */
 function moreWaysHtml(c, setName) {
-  if (!c.more || c.more.length === 0) {
+  const more = moreFor(c);
+  if (more.length === 0) {
     return "";
   }
 
-  const rows = c.more.map(function (alg, index) {
+  const rows = more.map(function (alg, index) {
     const watch =
       '<button class="mb" data-e="wt" data-id="' + c.id +
       '" data-i="' + (100 + index) +
@@ -1007,7 +1021,7 @@ function moreWaysHtml(c, setName) {
   });
 
   return (
-    '<details class="mw"><summary>More ways (' + c.more.length + ")</summary>" +
+    '<details class="mw"><summary>More ways (' + more.length + ")</summary>" +
     rows.join("") +
     "</details>"
   );
@@ -1019,11 +1033,12 @@ function alts(c, setName) {
 
 /* The first few extra algorithms, shown in the Trainer after you reveal an answer. */
 function moreChips(c) {
-  if (!c.more || c.more.length === 0) {
+  const more = moreFor(c);
+  if (more.length === 0) {
     return "";
   }
 
-  const shown = c.more.slice(0, 5).map(function (alg) {
+  const shown = more.slice(0, 5).map(function (alg) {
     return chip(alg);
   });
   return '<p class="mu">Other ways:</p>' + shown.join("");
@@ -1044,7 +1059,7 @@ function watchAlternative(id, index) {
   let label = c.n || "Algorithm";
 
   if (index >= 100) {
-    alg = c.more[index - 100];
+    alg = moreFor(c)[index - 100];
     label += " (another way)";
   } else if (index >= 0) {
     alg = UX[id][index];
@@ -3932,7 +3947,7 @@ function recFb(q, o) {
     diff = d != null ? `<p class="mu" style="margin:0 0 4px">They differ in ${d} visible sticker${d == 1 ? "" : "s"}.</p>` : "";
   }
   const btns = `<div class="row" style="margin:6px 0"><button class="btn pr" data-a="tr:rn">${last ? "See summary" : "Next question →"}</button>${cmp ? `<button class="btn" data-a="tr:rc">${RS.cmp ? "Show the case again" : "Show what I picked (" + o.n + ")"}</button>` : ""}<button class="btn" data-a="wt">▶ Watch algorithm</button></div>`;
-  return `${head}${btns}<p class="mu" style="margin:0 0 4px">${trHint(c)}</p><p class="mu" style="margin:6px 0 0">Algorithm for ${c.n}:</p>${chip(c.a)}${diff}<p class="mu">${trNote(c, q.note)}${q.hint ? " · hint used" : ""} · answered in ${(r.ms / 1000).toFixed(1)} s</p>`;
+  return `${head}${btns}<p class="mu" style="margin:0 0 4px">${trHint(c)}</p><p class="mu" style="margin:6px 0 0">Algorithm for ${c.n}:</p>${chip(c.a)}${moreChips(c)}${diff}<p class="mu">${trNote(c, q.note)}${q.hint ? " · hint used" : ""} · answered in ${(r.ms / 1000).toFixed(1)} s</p>`;
 }
 
 function recSetup() {
@@ -4092,7 +4107,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function trFb(c, good, picked, res, act, label) {
-  return `<p class="${good ? "ok" : "bad"}"><b>${good ? "✓ Correct" : "✗ Not quite"}</b> — ${good ? "it is" : "it was"} <b>${c.n}</b>${good ? "" : ", not " + picked.n}.</p><p class="mu" style="margin:0 0 4px">${c.t}</p>${chip(c.a)}<p class="mu">${trNote(c, res)}</p><div class="row"><button class="btn" data-a="wt">▶ Watch</button><button class="btn pr" data-a="${act}">${label}</button></div>`;
+  return `<p class="${good ? "ok" : "bad"}"><b>${good ? "✓ Correct" : "✗ Not quite"}</b> — ${good ? "it is" : "it was"} <b>${c.n}</b>${good ? "" : ", not " + picked.n}.</p><p class="mu" style="margin:0 0 4px">${c.t}</p>${chip(c.a)}${moreChips(c)}<p class="mu">${trNote(c, res)}</p><div class="row"><button class="btn" data-a="wt">▶ Watch</button><button class="btn pr" data-a="${act}">${label}</button></div>`;
 }
 
 /* --- Practice: run an algorithm yourself, timed and checked -------------------------------------------------
