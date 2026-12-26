@@ -2968,3 +2968,15 @@ body.mob .mtitle {
     animation-duration: .55s;
   }
 }
+
+/* ---------- "More ways" box under an algorithm ---------- */
+details.mw {
+  margin: 6px 0;
+}
+
+details.mw > summary {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--ac);
+  cursor: pointer;
+}
