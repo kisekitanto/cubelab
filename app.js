@@ -987,6 +987,73 @@ const OC = [["H", 20], ["Pi", 21], ["U", 22], ["T", 23], ["L", 24], ["Anti-Sune"
   ([n, i]) => A(n, OLLS[i], "Orients all four corners (edges already oriented)")
 );
 
+/* ---------- "More ways" under an algorithm ---------- */
+
+/*
+ * A folded box with the extra algorithms of a case. Tap the moves to copy them,
+ * press Watch to see one on the 3D cube. (Watch buttons use data-i = 100 + position.)
+ */
+function moreWaysHtml(c, setName) {
+  if (!c.more || c.more.length === 0) {
+    return "";
+  }
+
+  const rows = c.more.map(function (alg, index) {
+    const watch =
+      '<button class="mb" data-e="wt" data-id="' + c.id +
+      '" data-i="' + (100 + index) +
+      '" data-s="' + setName + '">▶ Watch</button>';
+    return '<div class="ar">' + chip(alg) + watch + "</div>";
+  });
+
+  return (
+    '<details class="mw"><summary>More ways (' + c.more.length + ")</summary>" +
+    rows.join("") +
+    "</details>"
+  );
+}
+
+function alts(c, setName) {
+  return moreWaysHtml(c, setName) + userAlts(c, setName);
+}
+
+/* The first few extra algorithms, shown in the Trainer after you reveal an answer. */
+function moreChips(c) {
+  if (!c.more || c.more.length === 0) {
+    return "";
+  }
+
+  const shown = c.more.slice(0, 5).map(function (alg) {
+    return chip(alg);
+  });
+  return '<p class="mu">Other ways:</p>' + shown.join("");
+}
+
+/*
+ * Watch one algorithm of a case on the 3D cube.
+ *   index < 0     -> the main algorithm
+ *   index 0..99   -> one of your own algorithms
+ *   index >= 100  -> one of the built-in "more ways"
+ */
+function watchAlternative(id, index) {
+  const c = ALL.find(function (x) {
+    return x.id == id;
+  }) || { a: id, n: "Algorithm" };
+
+  let alg = c.a;
+  let label = c.n || "Algorithm";
+
+  if (index >= 100) {
+    alg = c.more[index - 100];
+    label += " (another way)";
+  } else if (index >= 0) {
+    alg = UX[id][index];
+    label += " (your way)";
+  }
+
+  watch(alg, caseState(c.a), label);
+}
+
 /*ADV-START*/
 // Advanced Roux / ZZ sets. Found by computer search and checked on a virtual cube. Edit or add freely.
 const CM42 = [
